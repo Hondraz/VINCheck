@@ -581,6 +581,7 @@ def parse_safety_report(xml_bytes: bytes):
             continue
         def tx(tag, limit=600):
             v = re.sub(r"\s+", " ", item.findtext(tag) or "").strip()
+            v = re.sub(r"^null\s+", "", v)
             return v[:limit] or None
         out.append({
             "case": tx("caseNumber", 30),
@@ -722,21 +723,33 @@ def match_recalls(vehicle: dict, alerts=None):
         if year:
             prod_years = [int(y) for y in
                           re.findall(r"(?:19|20)\d{2}", a.get("production") or "")]
-            if prod_years and not (min(prod_years) - 1 <= year
+            # registered up to a year after production ended is plausible,
+            # registered before production started is not
+            if prod_years and not (min(prod_years) <= year
                                    <= max(prod_years) + 1):
                 continue
             pub = re.search(r"(\d{4})", a.get("date") or "")
             if not prod_years and pub and int(pub.group(1)) < year - 5:
                 continue
         hits.append(a)
-    hits.sort(key=lambda a: a.get("date") or "", reverse=True)
+    def _iso(a):
+        m = re.match(r"(\d{2})-(\d{2})-(\d{4})", a.get("date") or "")
+        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else ""
+    hits.sort(key=_iso, reverse=True)
     return hits[:10]
 
 
 def recalls_result(vehicle: dict) -> dict:
     status = safety_gate_status()
+    items = []
+    for a in match_recalls(vehicle):
+        a = dict(a)
+        for k in ("danger", "measures"):
+            if a.get(k):
+                a[k] = re.sub(r"^null\s+", "", a[k])
+        items.append(a)
     return {
-        "items": match_recalls(vehicle),
+        "items": items,
         "source": "EU Safety Gate (European Commission, CC0)",
         "data_complete": status["complete"],
         "data_updated": status["updated"],
