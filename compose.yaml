@@ -1,0 +1,16 @@
+services:
+  vincheck:
+    image: ghcr.io/hondraz/vincheck:latest
+    build: .
+    container_name: vincheck
+    restart: unless-stopped
+    ports:
+      - "8092:8092"
+    environment:
+      TZ: Europe/Prague
+      DATAOVOZIDLECH_API_KEY: "${DATAOVOZIDLECH_API_KEY:-}"
+      EQUIPMENT_API_URL: "${EQUIPMENT_API_URL:-}"
+      EQUIPMENT_API_KEY: "${EQUIPMENT_API_KEY:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+    volumes:
+      - ./data:/data

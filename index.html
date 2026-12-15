@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<title>VINCheck</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <img src="/icon.svg" alt="" width="44" height="44">
+    <div>
+      <h1>VINCheck</h1>
+      <p id="tagline"></p>
+    </div>
+    <button id="lang" type="button" aria-label="Language">EN</button>
+  </header>
+
+  <div id="demo" class="demo" hidden></div>
+
+  <form id="form" autocomplete="off">
+    <label id="label" for="q"></label>
+    <input id="q" name="q" type="text" inputmode="text" autocapitalize="characters"
+           autocomplete="off" autocorrect="off" spellcheck="false"
+           placeholder="TMB… / UAB123456 / AB123456">
+    <div class="types" role="group" aria-label="Type">
+      <button type="button" data-type="auto" class="on"></button>
+      <button type="button" data-type="vin">VIN</button>
+      <button type="button" data-type="orv">ORV</button>
+      <button type="button" data-type="tp">TP</button>
+    </div>
+    <p id="detected" class="hint"></p>
+    <button id="go" type="submit"></button>
+    <label id="photoBtn" class="photo" for="photo"></label>
+    <input id="photo" type="file" accept="image/*" capture="environment" hidden>
+    <p id="ocrStatus" class="hint" role="status"></p>
+  </form>
+
+  <section id="result" hidden></section>
+
+  <details id="settings">
+    <summary id="settingsTitle"></summary>
+    <div id="loginBox">
+      <label id="passwordLabel" for="adminPassword"></label>
+      <input id="adminPassword" type="password" autocomplete="current-password">
+      <button id="loginBtn" type="button"></button>
+    </div>
+    <div id="settingsBox" hidden>
+      <label for="apiKey">API klíč / API key (dataovozidlech.cz)</label>
+      <input id="apiKey" type="password" autocomplete="off" placeholder="••••••••">
+      <label for="eqUrl">Equipment API URL</label>
+      <input id="eqUrl" type="url" autocomplete="off" placeholder="https://…/{vin}">
+      <label for="eqKey">Equipment API key</label>
+      <input id="eqKey" type="password" autocomplete="off" placeholder="••••••••">
+      <button id="saveBtn" type="button"></button>
+    </div>
+    <p id="settingsStatus" class="hint" role="status"></p>
+  </details>
+  <p id="error" class="error" role="alert" hidden></p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
