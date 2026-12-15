@@ -17,6 +17,20 @@ const T = {
     firstReg: "První registrace", firstCz: "V ČR od", status: "Stav", seats: "Místa",
     equipment: "Výbava z výroby",
     noEquipment: "Nepodařilo se zjistit výbavu vozidla.",
+    category: "Kategorie", euro: "Emise", co2: "CO₂ město/mimo/kombi",
+    consumption: "Spotřeba l/100 km", dimensions: "Rozměry d×š×v",
+    wheelbase: "Rozvor", weight: "Provozní hmotnost", weightMax: "Největší hmotnost",
+    trailer: "Přívěs brzděný/nebrzděný", train: "Jízdní souprava",
+    tyres: "Pneu / ráfky", topSpeed: "Max. rychlost", axles: "Nápravy",
+    tpNumber: "Číslo TP", orvNumber: "Číslo ORV",
+    evidence: "Evidenční prohlídka", manufacturer: "Výrobce", plant: "Země výroby",
+    price: "Orientační odhad ceny",
+    priceNote: "Jen orientační odhad podle stáří a výkonu, bez nájezdu, stavu a výbavy. Není to ocenění.",
+    recalls: "Možné svolávací akce",
+    recallsNote: "Možná akce pro tento model podle EU Safety Gate, ne podle VIN. Ověř si ji podle VIN u výrobce.",
+    recallsNone: "V datech EU Safety Gate se pro tento model žádná akce nenašla.",
+    recallsLoading: "Data svolávacích akcí se ještě stahují, výsledek nemusí být úplný.",
+    sourceNhtsa: "Auto není v českém registru, údaje jsou z dekódování VIN (NHTSA vPIC).",
     warnings: {
       stk_expired: "STK je propadlá.",
       imported: "Auto bylo dovezené, v ČR je registrované později než poprvé.",
@@ -42,6 +56,20 @@ const T = {
     firstReg: "First registration", firstCz: "In Czechia since", status: "Status", seats: "Seats",
     equipment: "Factory equipment",
     noEquipment: "Could not determine the vehicle's equipment.",
+    category: "Category", euro: "Emissions", co2: "CO₂ city/highway/combined",
+    consumption: "Consumption l/100 km", dimensions: "Dimensions l×w×h",
+    wheelbase: "Wheelbase", weight: "Operating weight", weightMax: "Maximum weight",
+    trailer: "Trailer braked/unbraked", train: "Vehicle combination",
+    tyres: "Tyres / rims", topSpeed: "Top speed", axles: "Axles",
+    tpNumber: "TP number", orvNumber: "ORV number",
+    evidence: "Registration inspection", manufacturer: "Manufacturer", plant: "Plant country",
+    price: "Indicative price estimate",
+    priceNote: "Rough estimate from age and power only, without mileage, condition or equipment. Not a valuation.",
+    recalls: "Possible recall campaigns",
+    recallsNote: "Possible campaign for this model from EU Safety Gate, not matched by VIN. Verify by VIN with the manufacturer.",
+    recallsNone: "No campaign for this model was found in EU Safety Gate data.",
+    recallsLoading: "Recall data is still downloading, results may be incomplete.",
+    sourceNhtsa: "The car is not in the Czech register; data comes from VIN decoding (NHTSA vPIC).",
     warnings: {
       stk_expired: "The technical inspection has expired.",
       imported: "The car was imported; it was registered in Czechia later than first registered.",
@@ -114,30 +142,76 @@ function fmtDate(s) {
   const d = new Date(s + "T00:00:00");
   return isNaN(d) ? s : d.toLocaleDateString(lang === "cs" ? "cs-CZ" : "en-GB");
 }
+function fmtNum(n) {
+  return n === null || n === undefined ? null
+    : Number(n).toLocaleString(lang === "cs" ? "cs-CZ" : "en-GB");
+}
+function fmtTriple(a, unit) {
+  if (!Array.isArray(a)) return null;
+  const parts = a.map(x => x === null || x === undefined ? "–" : String(x).replace(".", ","));
+  return parts.join(" / ") + (unit ? " " + unit : "");
+}
 function render(data) {
   const t = T[lang], v = data.vehicle || {};
   const title = [v.brand, v.model, v.variant].filter(Boolean).join(" ") || "—";
   const engine = [v.engine_volume_ccm ? (v.engine_volume_ccm / 1000).toFixed(1).replace(".", ",") + " l" : null,
                   v.engine_type].filter(Boolean).join(" · ");
+  const dims = Array.isArray(v.dimensions_mm)
+    ? v.dimensions_mm.map(x => x ? fmtNum(x) : "–").join(" × ") + " mm" : null;
+  const trailer = (v.trailer_braked_kg || v.trailer_unbraked_kg)
+    ? `${fmtNum(v.trailer_braked_kg) || "–"} / ${fmtNum(v.trailer_unbraked_kg) || "–"} kg` : null;
   const cells = [
     [t.year, v.year], [t.fuel, v.fuel], [t.engine, engine || null],
     [t.power, v.power_kw ? v.power_kw + " kW" : null],
-    [t.color, v.color], [t.body, v.body], [t.stk, fmtDate(v.stk_until)],
+    [t.color, v.color], [t.body, v.body], [t.category, v.category],
+    [t.euro, v.euro], [t.co2, fmtTriple(v.co2, "g/km")],
+    [t.consumption, fmtTriple(v.consumption)],
+    [t.stk, fmtDate(v.stk_until)],
     [t.owners, v.owners], [t.operators, v.operators],
     [t.firstReg, fmtDate(v.first_registration)],
     [t.firstCz, fmtDate(v.first_registration_cz)],
-    [t.status, v.status], [t.seats, v.seats]
+    [t.status, v.status], [t.seats, v.seats],
+    [t.dimensions, dims],
+    [t.wheelbase, v.wheelbase_mm ? fmtNum(v.wheelbase_mm) + " mm" : null],
+    [t.weight, v.weight_operating_kg ? fmtNum(v.weight_operating_kg) + " kg" : null],
+    [t.weightMax, v.weight_max_kg ? fmtNum(v.weight_max_kg) + " kg" : null],
+    [t.trailer, trailer],
+    [t.train, v.train_weight_kg ? fmtNum(v.train_weight_kg) + " kg" : null],
+    [t.tyres, Array.isArray(v.tyres) ? v.tyres.join("; ") : null],
+    [t.topSpeed, v.top_speed_kmh ? v.top_speed_kmh + " km/h" : null],
+    [t.axles, v.axles], [t.tpNumber, v.tp_number], [t.orvNumber, v.orv_number],
+    [t.evidence, fmtDate(v.evidence_inspection)],
+    [t.manufacturer, v.manufacturer], [t.plant, v.plant_country]
   ].filter(([, val]) => val !== null && val !== undefined && val !== "");
   const warns = (v.warnings || []).map(w => t.warnings[w]).filter(Boolean);
   const eq = Array.isArray(data.equipment) && data.equipment.length
     ? `<ul class="equipment">${data.equipment.map(e => `<li>${esc(e)}</li>`).join("")}</ul>`
     : `<p class="noeq">${esc(t.noEquipment)}</p>`;
+  const price = data.price_estimate
+    ? `<h3>${esc(t.price)}</h3>
+       <p class="price">${fmtNum(data.price_estimate.low)} – ${fmtNum(data.price_estimate.high)} Kč</p>
+       <p class="note">${esc(t.priceNote)}</p>` : "";
+  const rec = data.recalls || {};
+  const recItems = Array.isArray(rec.items) ? rec.items : [];
+  const recalls = `<h3>${esc(t.recalls)}</h3>` + (recItems.length
+    ? `<ul class="recalls">${recItems.map(r => `<li>
+         <strong>${esc([r.brand, r.model].filter(Boolean).join(" "))}</strong>
+         <span class="note">${esc([r.case, r.date, r.risk].filter(Boolean).join(" · "))}</span>
+         ${r.danger ? `<div>${esc(r.danger)}</div>` : ""}
+         ${r.production ? `<div class="note">${esc(r.production)}</div>` : ""}
+       </li>`).join("")}</ul>
+       <p class="note">${esc(t.recallsNote)} ${esc(rec.source || "")}</p>`
+    : `<p class="noeq">${esc(t.recallsNone)}</p>`)
+    + (rec.data_complete ? "" : `<p class="note">${esc(t.recallsLoading)}</p>`);
   $("result").innerHTML = `
     <h2>${esc(title)}</h2>
     <p class="sub">${esc([v.year, v.fuel, v.color].filter(Boolean).join(" · "))}</p>
+    ${data.source === "nhtsa" ? `<p class="note">${esc(t.sourceNhtsa)}</p>` : ""}
     <div class="grid">${cells.map(([k, val]) =>
       `<div class="cell"><small>${esc(k)}</small><strong>${esc(val)}</strong></div>`).join("")}</div>
     ${warns.length ? `<div class="warn"><ul>${warns.map(w => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
+    ${price}
+    ${recalls}
     <h3>${esc(t.equipment)}</h3>${eq}`;
   $("result").hidden = false;
   $("result").scrollIntoView({behavior: "smooth", block: "start"});

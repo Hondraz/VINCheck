@@ -9,8 +9,10 @@ Factory equipment: only from a configured, lawful provider
 (EQUIPMENT_API_URL). When nothing is configured or the provider has no data,
 the UI simply says the equipment could not be determined. No scraping.
 """
+import gzip
 import hashlib
 import hmac
+import math
 import json
 import os
 import re
@@ -18,10 +20,13 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
+import xml.etree.ElementTree as ET
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,6 +45,13 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
 CACHE_TTL = int(os.environ.get("CACHE_TTL_SECONDS", str(24 * 3600)))
 RATE_LIMIT = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "20"))
 UPSTREAM_LIMIT = int(os.environ.get("UPSTREAM_LIMIT_PER_MINUTE", "25"))
+SAFETY_GATE_LIST_URL = os.environ.get(
+    "SAFETY_GATE_LIST_URL",
+    "https://ec.europa.eu/safety-gate-alerts/api/download/weeklyReport/list/xml/cs",
+).strip()
+SAFETY_GATE_FROM_YEAR = int(os.environ.get("SAFETY_GATE_FROM_YEAR", "2010"))
+NHTSA_URL = "https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues"
+USER_AGENT = "VINCheck/1.1 (+https://vin.hondrazlab.fun)"
 
 # ------------------------------------------------------------- web UI settings
 # Self-host settings (API key etc.) can be changed in the web UI, protected by
@@ -210,7 +222,7 @@ def cache_put(key: str, payload: dict):
 
 
 def cache_key(kind: str, value: str) -> str:
-    return hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()
+    return hashlib.sha256(f"v2:{kind}:{value}".encode()).hexdigest()
 
 
 # ----------------------------------------------------------------- rate limit
@@ -267,6 +279,50 @@ def _first_number(v):
         return None
     m = re.search(r"\d+(?:[.,]\d+)?", s)
     return m.group(0).replace(",", ".") if m else None
+
+
+def _clean_slash(v):
+    """Registry placeholder values like ' / / ' mean empty."""
+    s = _clean(v)
+    if not s or not re.search(r"[0-9A-Za-zÀ-ž]", s):
+        return None
+    return re.sub(r"\s+", " ", s).strip(" ;")
+
+
+def _num(v):
+    if isinstance(v, (int, float)) and v:
+        return float(v)
+    n = _first_number(v)
+    return float(n) if n else None
+
+
+def _int(v):
+    n = _num(v)
+    return int(n) if n else None
+
+
+def _triple(v):
+    """'146 / 106 / 120' -> [146.0, 106.0, 120.0], empty parts -> None."""
+    s = _clean_slash(v)
+    if not s:
+        return None
+    parts = []
+    for part in s.split("/"):
+        n = _first_number(part)
+        parts.append(float(n) if n else None)
+    return parts if any(x is not None for x in parts) else None
+
+
+def _tyres(v):
+    s = _clean(v)
+    if not s:
+        return None
+    seen = []
+    for line in re.split(r"[;\n]+", s):
+        line = re.sub(r"\s+", " ", line).strip(" /")
+        if line and re.search(r"\d", line) and line not in seen:
+            seen.append(line)
+    return seen or None
 
 
 def human_fuel(raw, electric, hybrid):
@@ -343,6 +399,28 @@ def map_registry(data: dict) -> dict:
         "status": status,
         "vin": normalize(_clean(data.get("VIN")) or "") or None,
         "warnings": warnings,
+        # extra registry fields the API already returns
+        "category": _clean(data.get("Kategorie")),
+        "euro": _clean_slash(data.get("EmisniUroven"))
+                or _clean_slash(data.get("EmiseEHKOSNEHSES")),
+        "co2": _triple(data.get("EmiseCO2")),
+        "consumption": _triple(data.get("SpotrebaNa100Km")),
+        "consumption_method": _clean_slash(data.get("SpotrebaMetodika")),
+        "dimensions_mm": _triple(data.get("Rozmery")),
+        "wheelbase_mm": _int(data.get("RozmeryRozvor")),
+        "track_mm": _triple(data.get("Rozchod")),
+        "weight_operating_kg": _int(data.get("HmotnostiProvozni")),
+        "weight_max_kg": _int(data.get("HmotnostiPripPov")),
+        "trailer_braked_kg": _int(data.get("HmotnostiPripPovBrzdenePV")),
+        "trailer_unbraked_kg": _int(data.get("HmotnostiPripPovNebrzdenePV")),
+        "train_weight_kg": _int(data.get("HmotnostiPripPovJS")),
+        "tyres": _tyres(data.get("NapravyPneuRafky")),
+        "axles": _clean_slash(data.get("NapravyPocetDruh")),
+        "top_speed_kmh": _int(data.get("NejvyssiRychlost")),
+        "tp_number": _clean(data.get("CisloTp")),
+        "orv_number": _clean(data.get("CisloOrv")),
+        "evidence_inspection": _date(data.get("EvidencniProhlidkaDne")),
+        "pre_registration_inspection": _date(data.get("PredRegistraciProhlidkaDne")),
     }
 
 
@@ -379,6 +457,299 @@ def fetch_equipment(vin):
     return out or None
 
 
+# ------------------------------------------------------------- price estimate
+
+_PREMIUM = {"BMW", "MERCEDES-BENZ", "MERCEDES", "AUDI", "PORSCHE", "LEXUS",
+            "LAND ROVER", "JAGUAR", "VOLVO", "TESLA", "MASERATI", "BENTLEY"}
+_BUDGET = {"DACIA", "LADA", "CHEVROLET", "SSANGYONG", "MG", "DR"}
+
+
+def estimate_price(vehicle: dict):
+    """Rough depreciation estimate in CZK. Indicative only: no mileage,
+    condition or equipment is known, so the range is deliberately wide."""
+    year = vehicle.get("year")
+    power = vehicle.get("power_kw")
+    if not year or not power:
+        return None
+    age = max(0, date.today().year - int(year))
+    brand = (vehicle.get("brand") or "").upper()
+    new_price = 420_000 + float(power) * 4_200
+    if brand in _PREMIUM:
+        new_price *= 1.35
+    elif brand in _BUDGET:
+        new_price *= 0.78
+    fuel = (vehicle.get("fuel") or "").lower()
+    if "elektřina" in fuel or "electric" in fuel:
+        new_price *= 1.25
+    # steep early depreciation flattening out, floor for old running cars
+    value = new_price * (0.86 ** min(age, 5)) * (0.90 ** max(0, age - 5))
+    value = max(value, 18_000)
+    owners = vehicle.get("owners")
+    if isinstance(owners, int) and owners >= 4:
+        value *= 0.90
+    if vehicle.get("imported"):
+        value *= 0.95
+    if "stk_expired" in (vehicle.get("warnings") or []):
+        value *= 0.85
+    low = max(10_000, round(value * 0.75 / 5000) * 5000)
+    high = round(value * 1.30 / 5000) * 5000
+    return {"low": int(low), "high": int(high), "currency": "CZK",
+            "indicative": True}
+
+
+# ---------------------------------------------------------------- NHTSA vPIC
+
+def map_nhtsa(row: dict, vin: str):
+    """Map a vPIC DecodeVinValues row; None when it knows nothing useful."""
+    if not isinstance(row, dict):
+        return None
+    make = _clean(row.get("Make"))
+    if not make:
+        return None
+    hp = _num(row.get("EngineHP"))
+    disp = _num(row.get("DisplacementL"))
+    year = _int(row.get("ModelYear"))
+    return {
+        "brand": make.title() if make.isupper() else make,
+        "model": _clean(row.get("Model")),
+        "variant": _clean(row.get("Trim")) or _clean(row.get("Series")),
+        "year": year,
+        "first_registration": None, "first_registration_cz": None,
+        "imported": False,
+        "body": _clean(row.get("BodyClass")) or _clean(row.get("VehicleType")),
+        "color": None,
+        "fuel": _clean(row.get("FuelTypePrimary")),
+        "engine_volume_ccm": int(disp * 1000) if disp else None,
+        "power_kw": round(hp * 0.7355, 1) if hp else None,
+        "engine_type": _clean(row.get("EngineModel")),
+        "transmission": _clean(row.get("TransmissionStyle")),
+        "seats": _clean(row.get("Seats")),
+        "stk_until": None, "owners": None, "operators": None,
+        "status": None, "vin": vin, "warnings": [],
+        "manufacturer": _clean(row.get("Manufacturer")),
+        "plant_country": _clean(row.get("PlantCountry")),
+    }
+
+
+def fetch_nhtsa(vin: str):
+    """Fallback VIN decode for cars outside the Czech register (free, no key)."""
+    if not vin:
+        return None
+    url = f"{NHTSA_URL}/{urllib.parse.quote(vin)}?format=json"
+    try:
+        req = urllib.request.Request(url, headers={
+            "Accept": "application/json", "User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read(1_000_000).decode("utf-8", "replace"))
+        return map_nhtsa((payload.get("Results") or [None])[0], vin)
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------- Safety Gate
+# EU Safety Gate weekly reports (CC0 open data, European Commission).
+# The index of motor-vehicle alerts is cached in the data directory and
+# refreshed weekly in a background thread; matching is by brand/model and
+# production period only, never by VIN, so hits are "possible" recalls.
+
+_safety_lock = threading.Lock()
+_safety_index = None          # {"reports": [...], "alerts": [...], "updated": str}
+_safety_index_mtime = 0.0
+_safety_syncing = False
+
+
+def _safety_path():
+    return DATA_DIR / "safety_gate.json.gz"
+
+
+def _norm_text(s) -> str:
+    s = unicodedata.normalize("NFKD", str(s or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^A-Z0-9]+", " ", s.upper()).strip()
+
+
+def parse_safety_report(xml_bytes: bytes):
+    """Motor-vehicle alerts from one weekly report XML."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
+    out = []
+    for item in root.iter("notifications"):
+        category = _norm_text(item.findtext("category"))
+        if "MOTOR" not in category and "VOZIDLA" not in category:
+            continue
+        def tx(tag, limit=600):
+            v = re.sub(r"\s+", " ", item.findtext(tag) or "").strip()
+            return v[:limit] or None
+        out.append({
+            "case": tx("caseNumber", 30),
+            "date": tx("publicationDate", 20),
+            "brand": tx("brand", 120),
+            "model": tx("name", 200),
+            "type": tx("type_numberOfModel", 300),
+            "risk": tx("riskType", 120),
+            "danger": tx("danger", 600),
+            "measures": tx("measures", 400),
+            "production": tx("productionDates", 300),
+            "reference": tx("reference", 300),
+        })
+    return out
+
+
+def _safety_load():
+    global _safety_index, _safety_index_mtime
+    try:
+        mtime = _safety_path().stat().st_mtime
+    except OSError:
+        return {"reports": [], "alerts": [], "updated": None}
+    with _safety_lock:
+        if _safety_index is None or mtime != _safety_index_mtime:
+            try:
+                _safety_index = json.loads(
+                    gzip.decompress(_safety_path().read_bytes()))
+                _safety_index_mtime = mtime
+            except Exception:
+                _safety_index = {"reports": [], "alerts": [], "updated": None}
+        return _safety_index
+
+
+def _safety_save(index):
+    global _safety_index, _safety_index_mtime
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = _safety_path().with_suffix(".tmp")
+    tmp.write_bytes(gzip.compress(json.dumps(index, ensure_ascii=False).encode(),
+                                  compresslevel=6))
+    tmp.replace(_safety_path())
+    with _safety_lock:
+        _safety_index = index
+        _safety_index_mtime = _safety_path().stat().st_mtime
+
+
+def _http_get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(4_000_000)
+
+
+def safety_gate_sync():
+    """Fetch weekly reports not in the cache yet (newest first)."""
+    global _safety_syncing
+    with _safety_lock:
+        if _safety_syncing:
+            return
+        _safety_syncing = True
+    try:
+        index = _safety_load()
+        updated = index.get("updated")
+        if updated and index.get("complete"):
+            try:
+                if (date.today() - date.fromisoformat(updated)).days < 7:
+                    return
+            except ValueError:
+                pass
+        root = ET.fromstring(_http_get(SAFETY_GATE_LIST_URL))
+        listed = []
+        for report in root.iter("weeklyReport"):
+            ref = (report.findtext("reference") or "").strip()
+            url = (report.findtext("URL") or "").strip().rstrip(",")
+            m = re.search(r"(\d{4})", ref)
+            if ref and url and m and int(m.group(1)) >= SAFETY_GATE_FROM_YEAR:
+                listed.append((ref, url))
+        have = set(index.get("reports") or [])
+        missing = [(r, u) for r, u in listed if r not in have]
+        if not missing:
+            index["complete"] = True
+            index["updated"] = date.today().isoformat()
+            _safety_save(index)
+            return
+        print(f"safety gate: fetching {len(missing)} weekly reports", flush=True)
+        alerts = list(index.get("alerts") or [])
+        done = list(have)
+        def fetch_one(pair):
+            ref, url = pair
+            try:
+                return ref, parse_safety_report(_http_get(url))
+            except Exception:
+                return ref, None
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(fetch_one, pair) for pair in missing]
+            for i, fut in enumerate(as_completed(futures), 1):
+                ref, rows = fut.result()
+                if rows is not None:
+                    alerts.extend(rows)
+                    done.append(ref)
+                if i % 10 == 0 or i == len(missing):
+                    _safety_save({"reports": sorted(set(done)), "alerts": alerts,
+                                  "updated": date.today().isoformat(),
+                                  "complete": i == len(missing)})
+        print(f"safety gate: index has {len(alerts)} motor-vehicle alerts",
+              flush=True)
+    except Exception as e:  # never break the app for recall data
+        print(f"safety gate sync failed: {type(e).__name__}", flush=True)
+    finally:
+        with _safety_lock:
+            _safety_syncing = False
+
+
+def safety_gate_status():
+    index = _safety_load()
+    return {"reports": len(index.get("reports") or []),
+            "alerts": len(index.get("alerts") or []),
+            "complete": bool(index.get("complete")),
+            "updated": index.get("updated")}
+
+
+def match_recalls(vehicle: dict, alerts=None):
+    """Possible Safety Gate recalls for this brand/model/period."""
+    brand = _norm_text(vehicle.get("brand"))
+    model_words = [w for w in _norm_text(vehicle.get("model")).split()
+                   if len(w) >= 3 and not w.isdigit()]
+    if not brand or not model_words:
+        return []
+    model = model_words[0]
+    year = vehicle.get("year")
+    if alerts is None:
+        alerts = _safety_load().get("alerts") or []
+    hits = []
+    for a in alerts:
+        if brand not in _norm_text(a.get("brand")):
+            continue
+        hay = _norm_text(" ".join(str(a.get(k) or "")
+                                  for k in ("model", "type", "danger")))
+        if model not in hay.split() and model not in hay:
+            continue
+        if year:
+            prod_years = [int(y) for y in
+                          re.findall(r"(?:19|20)\d{2}", a.get("production") or "")]
+            if prod_years and not (min(prod_years) - 1 <= year
+                                   <= max(prod_years) + 1):
+                continue
+            pub = re.search(r"(\d{4})", a.get("date") or "")
+            if not prod_years and pub and int(pub.group(1)) < year - 5:
+                continue
+        hits.append(a)
+    hits.sort(key=lambda a: a.get("date") or "", reverse=True)
+    return hits[:10]
+
+
+def recalls_result(vehicle: dict) -> dict:
+    status = safety_gate_status()
+    return {
+        "items": match_recalls(vehicle),
+        "source": "EU Safety Gate (European Commission, CC0)",
+        "data_complete": status["complete"],
+        "data_updated": status["updated"],
+    }
+
+
+def enrich(result: dict) -> dict:
+    vehicle = result.get("vehicle") or {}
+    result["price_estimate"] = estimate_price(vehicle)
+    result["recalls"] = recalls_result(vehicle)
+    return result
+
+
 # ----------------------------------------------------------------------- demo
 
 WMI_BRANDS = {
@@ -391,7 +762,7 @@ WMI_BRANDS = {
 
 def demo_result(kind: str, value: str) -> dict:
     brand = WMI_BRANDS.get(value[:3]) if kind == "vin" else None
-    return {
+    result = {
         "demo": True,
         "identifier_type": kind,
         "vehicle": {
@@ -418,7 +789,17 @@ def demo_result(kind: str, value: str) -> dict:
             "warnings": [],
         },
         "equipment": None,
+        "source": "demo",
     }
+    v = result["vehicle"]
+    v.update({"category": "M1", "euro": "EURO 6", "co2": [150.0, 110.0, 125.0],
+              "consumption": [5.6, 4.2, 4.7], "dimensions_mm": [4686.0, 1814.0, 1461.0],
+              "wheelbase_mm": 2686, "weight_operating_kg": 1415,
+              "weight_max_kg": 1950, "trailer_braked_kg": 1600,
+              "trailer_unbraked_kg": 650, "tyres": ["205/55 R16 91V / 6.5J x 16 ET46"],
+              "top_speed_kmh": 207, "tp_number": None, "orv_number": None,
+              "evidence_inspection": None})
+    return enrich(result)
 
 
 # ---------------------------------------------------------------------- check
@@ -459,7 +840,8 @@ def check(kind: str, value: str) -> dict:
             break
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                raise CheckError("not_found", 404)
+                payload = {}
+                break
             last_error = f"HTTP {e.code}"
         except Exception as e:  # noqa: BLE001 - logged without identifier
             last_error = type(e).__name__
@@ -471,16 +853,29 @@ def check(kind: str, value: str) -> dict:
 
     data = payload.get("Data") if isinstance(payload, dict) else None
     if not isinstance(data, dict) or not data:
-        raise CheckError("not_found", 404)
+        # Outside the Czech register: try the free NHTSA VIN decoder.
+        vehicle = fetch_nhtsa(value) if kind == "vin" else None
+        if vehicle is None:
+            raise CheckError("not_found", 404)
+        result = enrich({
+            "demo": False,
+            "identifier_type": kind,
+            "vehicle": vehicle,
+            "equipment": fetch_equipment(value),
+            "source": "nhtsa",
+        })
+        cache_put(key, result)
+        return result
 
     vehicle = map_registry(data)
-    result = {
+    result = enrich({
         "demo": False,
         "identifier_type": kind,
         "vehicle": vehicle,
         "equipment": fetch_equipment(vehicle.get("vin")
                                      or (value if kind == "vin" else None)),
-    }
+        "source": "registry",
+    })
     cache_put(key, result)
     return result
 
@@ -528,7 +923,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/health":
             self._json(200, {"ok": True, "demo": not bool(api_key()),
-                             "equipment_provider": bool(equipment_url())})
+                             "equipment_provider": bool(equipment_url()),
+                             "safety_gate": safety_gate_status()})
             return
         if path == "/api/check":
             self._check(parsed)
@@ -628,6 +1024,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(e.status, {"error": e.code})
             return
         result = dict(result)
+        # recalls/price are local: refresh so a growing Safety Gate index
+        # shows up even for registry results cached earlier
+        if result.get("vehicle"):
+            result["recalls"] = recalls_result(result["vehicle"])
+            result["price_estimate"] = estimate_price(result["vehicle"])
         result["check_digit_ok"] = vin_check_digit_ok(value) if kind == "vin" else None
         self._json(200, result)
 
@@ -635,6 +1036,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     load_settings(); admin_secret()
+    threading.Thread(target=safety_gate_sync, daemon=True,
+                     name="safety-gate").start()
     print(f"VINCheck on :{PORT} demo={not bool(api_key())}", flush=True)
     server.serve_forever()
 

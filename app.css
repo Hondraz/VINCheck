@@ -39,3 +39,8 @@ h3{margin:22px 0 10px;font-size:18px}
 #settings label{display:block;margin-top:14px}
 #settings input{width:100%;margin-top:8px;padding:13px;font-size:16px;background:#0d1526;color:var(--text);border:1px solid var(--line);border-radius:12px}
 #settings button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:12px;background:var(--accent);color:#1a1200;font-weight:800;cursor:pointer}
+.price{font-size:24px;font-weight:800;color:var(--accent);margin:0 0 4px}
+.note{color:var(--muted);font-size:13px;margin:4px 0 0}
+.recalls{margin:0;padding-left:18px;line-height:1.5}
+.recalls li{margin:10px 0}
+.recalls .note{display:block}

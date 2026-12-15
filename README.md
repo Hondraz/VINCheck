@@ -27,7 +27,14 @@ photo is read **in your browser** (barcode detection / OCR) and never uploaded.
 
 The result is plain language: make and model, year, fuel, engine, power,
 colour, body, technical inspection validity, number of owners, import hint
-and warnings. Factory equipment is shown when a lawful provider is configured;
+and warnings — plus emissions/CO₂, consumption, dimensions, weights, trailer
+limits, tyres, top speed and document numbers from the same register record.
+Cars outside the Czech register fall back to the free NHTSA vPIC VIN decoder.
+Possible recall campaigns for the model come from the EU Safety Gate weekly
+reports (European Commission, CC0 open data), cached on the server and
+refreshed weekly; they are matched by brand/model/period, not by VIN, so
+verify by VIN with the manufacturer. An indicative price estimate from age
+and power is shown as a wide range, clearly labelled as not a valuation. Factory equipment is shown when a lawful provider is configured;
 otherwise the page simply says the equipment could not be determined.
 
 Basic data comes from the official Czech vehicle register API
@@ -58,6 +65,7 @@ Template repositories** and install **VINCheck**.
 | `EQUIPMENT_API_KEY` | Optional bearer token for the equipment provider. |
 | `PORT` | Port, default `8092`. |
 | `DATA_DIR` | Cache directory, default `/data`. |
+| `SAFETY_GATE_FROM_YEAR` | Oldest EU Safety Gate weekly reports to cache, default `2010`. |
 
 ## 🇨🇿 Česky
 
@@ -66,7 +74,14 @@ vybereš sám. VIN štítek nebo doklad můžeš i vyfotit; fotka se čte **v tv
 prohlížeči** (čárový kód / OCR) a nikam se neposílá.
 
 Výsledek je v lidské řeči: značka a model, rok, palivo, motor, výkon, barva,
-karoserie, platnost STK, počet vlastníků, dovoz a varování. Výbava z výroby
+karoserie, platnost STK, počet vlastníků, dovoz a varování — plus emise/CO₂,
+spotřeba, rozměry, hmotnosti, přívěs, pneu, max. rychlost a čísla dokladů
+ze stejného záznamu registru. Auta mimo český registr se dekódují přes
+bezplatné NHTSA vPIC. Možné svolávací akce pro model jsou z týdenních zpráv
+EU Safety Gate (Evropská komise, otevřená data CC0), cachované na serveru a
+aktualizované týdně; párují se podle značky/modelu/období, ne podle VIN,
+takže si je ověř podle VIN u výrobce. Orientační odhad ceny podle stáří a
+výkonu se ukazuje jako široké rozpětí a není to ocenění. Výbava z výroby
 se ukáže, když je nastavený legální poskytovatel; jinak stránka prostě napíše,
 že se nepodařilo zjistit výbavu vozidla.
 
